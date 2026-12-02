@@ -1,6 +1,5 @@
 import logging
 import sys
-from collections.abc import Mapping
 from os import environ
 import click
 import pytest
@@ -8,7 +7,6 @@ import typer
 import logging
 
 from macrostrat.app_frame import Application
-from macrostrat.app_frame.secrets import Secret
 from macrostrat.schema_management.cli import create_schema_cli
 from sqlalchemy.engine import make_url
 from macrostrat.database import Database
@@ -45,28 +43,16 @@ def config():
     env_class = environments.env_class.value
     console.print(f"config file:     {environments.config_file or '[dim]none[/]'}")
     console.print(f"environment:     {environments.env or '[dim]none[/]'} ({env_class})")
-    console.print(f"database:        {_describe(settings.get('database'))}")
+    console.print(f"database:        {_describe(settings)}")
     console.print(f"app role:        {APP_OWNER}")
     console.print(f"planning image:  {settings.get('planning_image')}")
     console.print(f"admin users:     {', '.join(settings.get('admin_users') or []) or '[dim]none[/]'}")
 
 
-def _describe(database) -> str:
-    if database is None:
+def _describe(settings) -> str:
+    if settings.get("database") is None:
         return f"[dim]not set; from .env:[/] {_hide_password(admin_database_url())}"
-    if isinstance(database, Secret):
-        # A reference names the credential without being one.
-        return f"{database.ref} [dim](not fetched)[/]"
-    if not isinstance(database, Mapping):
-        return _hide_password(database)
-    password = database.get("password")
-    if isinstance(password, Secret):
-        password = f"{password.ref} [dim](not fetched)[/]"
-    elif password is not None:
-        password = "***"
-    address = f"{database.get('host')}:{database.get('port') or 5432}"
-    dbname = database.get("dbname") or "mapboard"
-    return f"{database.get('user')}@{address}/{dbname}, password {password}"
+    return settings.describe_database(default_database="mapboard")
 
 
 def _hide_password(url: str) -> str:

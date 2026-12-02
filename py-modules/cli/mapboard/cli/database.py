@@ -1,16 +1,14 @@
 from pathlib import Path
-from subprocess import run
 from sys import stdin
 from typing import Optional
 from datetime import datetime
 
-from macrostrat.database.transfer import pg_dump_to_file
-from macrostrat.utils.shell import run
+from macrostrat.database.transfer import pg_dump_to_file, postgres_tool
 
 from mapboard.core.database import get_topology_manager
 from mapboard.topology_manager.database import Database
 from sqlalchemy import text
-from typer import Argument, Context, Option, Typer
+from typer import Argument, Context, Exit, Option, Typer
 
 from .fixtures import apply_fixtures
 from mapboard.cli.migrate_utils import pg_dump_cluster
@@ -42,18 +40,14 @@ def get_srid(db: Database, schema="mapboard") -> Optional[int]:
 )
 def psql(ctx: Context, database: Optional[str] = None):
     """Run psql in the database container"""
-    DATABASE_URL = admin_database_url(database)
-
-    flags = [
-        "-i",
-        "--rm",
-        "--network",
-        "host",
-    ]
+    flags = []
     if len(ctx.args) == 0 and stdin.isatty():
         flags.append("-t")
-
-    run("docker", "run", *flags, "postgres:15", "psql", DATABASE_URL, *ctx.args)
+    # The connection goes in PG* variables, keeping the password out of argv.
+    command = postgres_tool(
+        admin_database_url(database), "psql", ctx.args, image="postgres:15", flags=flags
+    )
+    raise Exit(command.run())
 
 
 @db_app.command(name="run")
