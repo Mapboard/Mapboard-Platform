@@ -126,6 +126,106 @@ def _raise_on_mismatch(problems, context: str):
     raise RuntimeError(f"Row-count verification failed for {context}: {detail}")
 
 
+# `nextval` column defaults in a schema that don't depend on a sequence. A default
+# written `nextval('s.seq'::regclass)` binds the sequence by OID, so it follows a
+# schema rename; one that builds the name as text (`nextval(('map_digitizer' ||
+# '.linework_id_seq')::regclass)`) is resolved at each insert and keeps the old name.
+_UNBOUND_SEQUENCE_DEFAULTS = """
+SELECT n.nspname AS schema, c.relname AS table_name, a.attname AS column_name,
+       pg_get_expr(d.adbin, d.adrelid) AS expression
+FROM pg_attrdef d
+JOIN pg_class c ON c.oid = d.adrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
+WHERE n.nspname = ANY(:schemas)
+  AND pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval(%'
+  AND NOT EXISTS (
+    SELECT 1 FROM pg_depend dep
+    JOIN pg_class s ON s.oid = dep.refobjid AND s.relkind = 'S'
+    WHERE dep.classid = 'pg_attrdef'::regclass
+      AND dep.objid = d.oid
+      AND dep.refclassid = 'pg_class'::regclass
+  )
+ORDER BY 1, 2, 3
+"""
+
+
+def unbound_sequence_defaults(db: Database, schemas: list[str]) -> list:
+    """Column defaults in `schemas` that name their sequence as text, not by OID."""
+    if not schemas:
+        return []
+    return db.run_query(_UNBOUND_SEQUENCE_DEFAULTS, dict(schemas=list(schemas))).all()
+
+
+def _sequence_named_in(expression: str) -> str | None:
+    """The unqualified sequence name a `nextval(...)` default spells out as text."""
+    literals = re.findall(r"'((?:[^']|'')*)'", expression)
+    if not literals:
+        return None
+    # The pieces of a concatenated name, joined: 'map_digitizer' || '.linework_id_seq'.
+    name = "".join(lit.replace("''", "'") for lit in literals)
+    return name.rsplit(".", 1)[-1].strip('"') or None
+
+
+def repoint_sequence_defaults(db: Database, schemas: list[str]) -> list[str]:
+    """Bind each text-named `nextval` default in `schemas` to the sequence of the same
+    name in the column's own schema, which is where a migrated schema's sequences are.
+
+    The sequence becomes owned by its column if no column owns it, so it travels with
+    the table. A default whose sequence isn't in the schema is left as it is and
+    reported. Returns the problems, one line each; an empty list means all were bound.
+    """
+    problems = []
+    for row in unbound_sequence_defaults(db, schemas):
+        column = f"{row.schema}.{row.table_name}.{row.column_name}"
+        seq_name = _sequence_named_in(row.expression)
+        owner = (
+            db.run_query(
+                """
+                SELECT s.oid, dep.refobjid IS NOT NULL AS owned
+                FROM pg_class s
+                JOIN pg_namespace n ON n.oid = s.relnamespace
+                LEFT JOIN pg_depend dep
+                  ON dep.objid = s.oid AND dep.classid = 'pg_class'::regclass
+                 AND dep.deptype IN ('a', 'i')
+                WHERE s.relkind = 'S' AND n.nspname = :schema AND s.relname = :name
+                """,
+                dict(schema=row.schema, name=seq_name),
+            ).one_or_none()
+            if seq_name
+            else None
+        )
+        if owner is None:
+            problems.append(
+                f"{column}: no sequence {row.schema}.{seq_name} for default {row.expression}"
+            )
+            continue
+
+        table = Identifier(row.schema, row.table_name)
+        col = Identifier(row.column_name)
+        sequence = Identifier(row.schema, seq_name)
+        db.run_sql(
+            "ALTER TABLE {table} ALTER COLUMN {col} SET DEFAULT nextval({seq}::regclass)",
+            dict(table=table, col=col, seq=Literal(f'"{row.schema}"."{seq_name}"')),
+            raise_errors=True,
+        )
+        if not owner.owned:
+            db.run_sql(
+                "ALTER SEQUENCE {seq} OWNED BY {table}.{col}",
+                dict(seq=sequence, table=table, col=col),
+                raise_errors=True,
+            )
+        print(f"    bound {column} default to {row.schema}.{seq_name}")
+    return problems
+
+
+def _raise_on_unbound_defaults(problems: list[str]):
+    if problems:
+        raise RuntimeError(
+            "Sequence defaults could not be bound:\n  - " + "\n  - ".join(problems)
+        )
+
+
 def clone_schema(from_db, to_db, *, schemas=None, tables=None, container=None):
     """Clone schemas and/or tables verbatim (structure + data) from one database to
     another via ``pg_dump | pg_restore``. Objects land under their ORIGINAL names; the
@@ -514,6 +614,12 @@ def migrate_auxiliary_schemas(
 
     _raise_on_mismatch(problems, f"auxiliary schemas from {source_database}")
 
+    # Text-named sequence defaults kept the source schema's name through the rename.
+    targets = [project_schema_name(project, s) for s in aux]
+    if pub_tables:
+        targets.append(project_schema_name(project, "base"))
+    _raise_on_unbound_defaults(repoint_sequence_defaults(db, targets))
+
     db.session.commit()
 
 
@@ -864,6 +970,11 @@ def migrate_canvas(db: Database, project, context):
             dict(table=Identifier(data_schema, "linework")),
             raise_errors=True,
         )
+
+    # 3b. Bind id defaults that name their sequence as text (e.g. 'map_digitizer' ||
+    #     '.linework_id_seq') to the cloned sequence, or every insert into the table
+    #     looks for the source schema.
+    _raise_on_unbound_defaults(repoint_sequence_defaults(db, [data_schema]))
 
     # 4. Drop the topology-derived columns the fixtures own (topo TopoGeometry + the
     #    cloned check_topogeom_topo tied to the *source* topology, plus geometry_hash /

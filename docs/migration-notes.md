@@ -29,11 +29,12 @@ renames (the data/topo schemas take the canvas *slug* as discriminator, not the
 source schema name, so a name-based rewrite keyed on the auxiliary scheme skips
 them).
 
-**Still broken in naukluft** (5 functions, all editing/topology operations):
+**Still broken in naukluft** (editing/topology operations):
 
 | Function | Unresolved bare references |
 |---|---|
-| `map_data.get_location_info` | `map_digitizer.*`, `map_topology.*` |
+| ~~`map_data.get_location_info`~~ | fixed in development 2026-12-12 (recreated from `migrations/legacy/mapboard-api-functions.sql`): it broke the map's info click |
+| `map_data.linework_snapendpoints` | `map_digitizer` (not in the 2026-10-02 count) |
 | `mapping.move_unit_bounds_to_layer` | `map_digitizer.*`, `map_topology.*`, `mapping.subunits` |
 | `mapping.update_contacts` | `mapping.contact`, `mapping.linework`, `map_topology.topologize` |
 | `mapping.insert_generalized` | `mapping.generalized_face` |
@@ -52,6 +53,24 @@ than patched.
   rename the **canvas** data/topo schemas inside function and view bodies, not
   only the auxiliary schemas — so editing-layer objects come across intact for
   every project.
+
+### Column defaults that name their sequence as text (fixed)
+
+**Observed:** 2026-12-12, naukluft in development: the composite-layer step of a
+topology rebuild failed with `schema "map_digitizer" does not exist` on an `INSERT`
+into `linework`. The legacy `recreate-indexes.sql` had set
+`linework.id` / `polygon.id` to `nextval(('map_digitizer' || '.linework_id_seq')::regclass)`:
+the sequence name is text, resolved at every insert, so unlike a
+`nextval('…'::regclass)` default it did not follow the schema rename. Any insert that
+leaves the id to the default failed; the composite step's was the first.
+
+**Fixed.** `migrate-projects` now binds such defaults to the same-named sequence in
+the migrated schema (`repoint_sequence_defaults` in `migrate_utils`), making the
+column own the sequence, for canvas data schemas and auxiliary schemas alike; a
+default whose sequence did not come across fails the project's migration. Databases
+migrated before this converge with `mapboard schema migrate --apply`
+(`project-sequence-defaults`). Development needed nothing more: naukluft was repaired
+by hand the same day.
 
 ### Detection query
 Find migrated routines whose bodies still reference a pre-migration bare schema:
